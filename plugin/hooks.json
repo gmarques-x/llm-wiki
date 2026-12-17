@@ -1,0 +1,30 @@
+{
+  "llm-wiki-hooks": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "bash ./hooks/session-start.sh",
+        "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ./hooks/post-tool-use.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "bash ./hooks/session-stop.sh",
+        "timeout": 10
+      }
+    ]
+  }
+}

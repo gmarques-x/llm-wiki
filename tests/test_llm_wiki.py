@@ -1480,5 +1480,208 @@ class TestCLIAndHooks(unittest.TestCase):
             self.assertNotEqual(self._git_head(vault), head_before)
 
 
+class TestPlugin(unittest.TestCase):
+    PLUGIN_DIR = REPO_ROOT / "plugin"
+    BIN_PATH = REPO_ROOT / "bin" / "llm-wiki"
+
+    def _sandbox_env(self, home: Path, vault: Path, dev_dir: Path, tmp_dir: Path) -> dict[str, str]:
+        return {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/local/bin"),
+            "HOME": str(home),
+            "TMPDIR": str(tmp_dir),
+            "LLM_WIKI_VAULT": str(vault),
+            "LLM_WIKI_DEV_DIR": str(dev_dir),
+            "GIT_AUTHOR_NAME": "Test User",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test User",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+
+    def test_plugin_structure_and_size_budgets(self) -> None:
+        from llm_wiki.parser import parse_frontmatter
+
+        manifest_path = self.PLUGIN_DIR / "plugin.json"
+        hooks_path = self.PLUGIN_DIR / "hooks.json"
+        rules_path = self.PLUGIN_DIR / "rules" / "AGENTS.md"
+        skill_path = self.PLUGIN_DIR / "skills" / "llm-wiki" / "SKILL.md"
+
+        self.assertTrue(manifest_path.is_file(), "Missing plugin/plugin.json")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest.get("name"), "llm-wiki")
+        self.assertTrue(manifest.get("displayName"))
+        self.assertTrue(manifest.get("version"))
+        self.assertTrue(manifest.get("description"))
+
+        self.assertTrue(hooks_path.is_file(), "Missing plugin/hooks.json")
+        hooks_doc = json.loads(hooks_path.read_text(encoding="utf-8"))
+        self.assertIn("llm-wiki-hooks", hooks_doc)
+        hooks = hooks_doc["llm-wiki-hooks"]
+
+        self.assertIn("SessionStart", hooks)
+        self.assertEqual(hooks["SessionStart"][0]["command"], "bash ./hooks/session-start.sh")
+
+        self.assertIn("PostToolUse", hooks)
+        self.assertEqual(hooks["PostToolUse"][0]["matcher"], "write_file|edit_file|run_command")
+        self.assertEqual(
+            hooks["PostToolUse"][0]["hooks"][0]["command"],
+            "bash ./hooks/post-tool-use.sh",
+        )
+
+        self.assertIn("Stop", hooks)
+        self.assertEqual(hooks["Stop"][0]["command"], "bash ./hooks/session-stop.sh")
+
+        for script_name in ("session-start.sh", "post-tool-use.sh", "session-stop.sh"):
+            script_path = self.PLUGIN_DIR / "hooks" / script_name
+            self.assertTrue(script_path.is_file(), f"Missing {script_path}")
+            self.assertTrue(os.access(script_path, os.X_OK), f"Not executable: {script_path}")
+
+        self.assertTrue(rules_path.is_file(), "Missing plugin/rules/AGENTS.md")
+        rules_bytes = rules_path.read_bytes()
+        self.assertLess(len(rules_bytes), 4096, f"AGENTS.md is {len(rules_bytes)} bytes (>= 4096)")
+
+        self.assertTrue(skill_path.is_file(), "Missing plugin/skills/llm-wiki/SKILL.md")
+        skill_text = skill_path.read_text(encoding="utf-8")
+        fm, _body, err = parse_frontmatter(skill_text)
+        self.assertIsNone(err, f"Invalid SKILL.md frontmatter: {err}")
+        self.assertEqual(fm.get("name"), "llm-wiki")
+        self.assertTrue(isinstance(fm.get("description"), str) and fm["description"].strip())
+
+        for file_path in self.PLUGIN_DIR.rglob("*"):
+            if file_path.is_file():
+                content = file_path.read_text(encoding="utf-8")
+                self.assertNotIn("/Users/", content, f"Hardcoded /Users/ path found in {file_path}")
+
+    def test_plugin_shell_hook_wrappers_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            home = tmp_path / "home"
+            home.mkdir()
+            vault = tmp_path / "Notes"
+            dev_dir = tmp_path / "Developer"
+            app_dir = dev_dir / "my-app"
+            (app_dir / ".git").mkdir(parents=True)
+            art_dir = tmp_path / "artifact"
+            art_dir.mkdir()
+
+            env = self._sandbox_env(home, vault, dev_dir, tmp_path)
+            init_res = subprocess.run(
+                [str(self.BIN_PATH), "init"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(init_res.returncode, 0, init_res.stderr)
+
+            (vault / "Projects" / "my-app.md").write_text(
+                "---\nsummary: My app summary for shell hook test.\n---\n",
+                encoding="utf-8",
+            )
+
+            # Simulate symlinked plugin install dir (~/.gemini/config/plugins/llm-wiki -> repo/plugin)
+            plugin_link = tmp_path / "llm-wiki-plugin-link"
+            plugin_link.symlink_to(self.PLUGIN_DIR)
+
+            # 1. SessionStart
+            start_payload = {
+                "cwd": str(app_dir),
+                "workspacePaths": [str(app_dir)],
+                "conversationId": "shell-c1",
+            }
+            start_res = subprocess.run(
+                ["bash", "./hooks/session-start.sh"],
+                cwd=str(plugin_link),
+                input=json.dumps(start_payload),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(start_res.returncode, 0, start_res.stderr)
+            start_data = json.loads(start_res.stdout)
+            self.assertIn("injectSteps", start_data)
+            msg = start_data["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("my-app", msg)
+
+            # 2. PostToolUse
+            post_payload = {
+                "toolCall": {
+                    "name": "write_file",
+                    "args": {"Path": str(vault / "Wiki" / "Issues" / "shell-bug.md")},
+                },
+                "artifactDirectoryPath": str(art_dir),
+                "conversationId": "shell-c1",
+            }
+            post_res = subprocess.run(
+                ["bash", "./hooks/post-tool-use.sh"],
+                cwd=str(self.PLUGIN_DIR),
+                input=json.dumps(post_payload),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(post_res.returncode, 0, post_res.stderr)
+            self.assertEqual(json.loads(post_res.stdout), {})
+            marker = art_dir / "scratch" / ".llm-wiki-touched"
+            self.assertTrue(marker.is_file())
+
+            # Write valid issue note so Stop commits it
+            (vault / "Wiki" / "Issues" / "shell-bug.md").write_text(
+                (
+                    "---\n"
+                    "type: issue\n"
+                    "title: Shell Bug\n"
+                    "status: active\n"
+                    "confidence: verified\n"
+                    "sources:\n"
+                    '  - "session:2026-12-17"\n'
+                    "updated: 2026-12-17\n"
+                    "summary: Shell hook integration test note.\n"
+                    "---\n"
+                ),
+                encoding="utf-8",
+            )
+
+            # 3. Stop
+            stop_payload = {
+                "terminationReason": "NO_TOOL_CALL",
+                "continuationActive": False,
+                "cwd": str(app_dir),
+                "artifactDirectoryPath": str(art_dir),
+                "conversationId": "shell-c1",
+            }
+            stop_res = subprocess.run(
+                ["bash", "./hooks/session-stop.sh"],
+                cwd=str(self.PLUGIN_DIR),
+                input=json.dumps(stop_payload),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(stop_res.returncode, 0, stop_res.stderr)
+            self.assertEqual(json.loads(stop_res.stdout), {})
+            self.assertFalse(marker.exists())
+            self.assertIn(
+                "Wiki/Issues/shell-bug|Shell Bug",
+                (vault / "Wiki" / "index.md").read_text(encoding="utf-8"),
+            )
+
+            # 4. Fail-open when CLI fails or is unreachable
+            broken_env = {**env, "PATH": "/nonexistent"}
+            fail_open_res = subprocess.run(
+                ["/bin/bash", "./hooks/session-start.sh"],
+                cwd=str(self.PLUGIN_DIR),
+                input="not-json{",
+                capture_output=True,
+                text=True,
+                env=broken_env,
+                check=False,
+            )
+            self.assertEqual(fail_open_res.returncode, 0, fail_open_res.stderr)
+            self.assertEqual(json.loads(fail_open_res.stdout), {})
+
+
 if __name__ == "__main__":
     unittest.main()
