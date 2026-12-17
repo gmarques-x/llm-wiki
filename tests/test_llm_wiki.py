@@ -1042,5 +1042,443 @@ class TestLint(unittest.TestCase):
             self.assertEqual(res["findings"], [])
 
 
+class TestCLIAndHooks(unittest.TestCase):
+    BIN_PATH = REPO_ROOT / "bin" / "llm-wiki"
+
+    def _sandbox_env(self, home: Path, vault: Path, dev_dir: Path, tmp_dir: Path | None = None) -> dict[str, str]:
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/local/bin"),
+            "HOME": str(home),
+            "LLM_WIKI_VAULT": str(vault),
+            "LLM_WIKI_DEV_DIR": str(dev_dir),
+            "GIT_AUTHOR_NAME": "Test User",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test User",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        if tmp_dir is not None:
+            env["TMPDIR"] = str(tmp_dir)
+        elif "TMPDIR" in os.environ:
+            env["TMPDIR"] = os.environ["TMPDIR"]
+        return env
+
+    def _run_cli(
+        self,
+        args: list[str],
+        env: dict[str, str],
+        stdin_text: str | None = None,
+        cwd: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(self.BIN_PATH), *args],
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=str(cwd) if cwd is not None else None,
+            check=False,
+        )
+
+    def _git_head(self, vault: Path) -> str:
+        res = subprocess.run(
+            ["git", "-C", str(vault), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return res.stdout.strip()
+
+    def _git_log_count(self, vault: Path) -> int:
+        res = subprocess.run(
+            ["git", "-C", str(vault), "rev-list", "--count", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return int(res.stdout.strip())
+
+    def test_cli_end_to_end_init_sync_log_lint_context_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            home = tmp_path / "home"
+            home.mkdir()
+            vault = tmp_path / "Notes"
+            dev_dir = tmp_path / "Developer"
+            app_dir = dev_dir / "my-app"
+            (app_dir / ".git").mkdir(parents=True)
+            (app_dir / "pyproject.toml").write_text("[project]\nname = 'my-app'\n", encoding="utf-8")
+
+            env = self._sandbox_env(home, vault, dev_dir, tmp_path)
+
+            init_res = self._run_cli(["init"], env)
+            self.assertEqual(init_res.returncode, 0, init_res.stderr)
+            self.assertTrue((vault / "Wiki" / "index.md").is_file())
+            self.assertTrue((vault / ".git").is_dir())
+            initial_commits = self._git_log_count(vault)
+            self.assertEqual(initial_commits, 1)
+
+            # Write valid issue note + inbound link from Projects/my-app.md
+            (vault / "Projects" / "my-app.md").write_text(
+                (
+                    "---\n"
+                    "title: my-app\n"
+                    "stack:\n"
+                    "  - python\n"
+                    "summary: Sample Python app.\n"
+                    "---\n\n"
+                    "## Guardrails\n"
+                    "- Keep CLI stdlib-only.\n\n"
+                    "See [[sample-bug]].\n"
+                ),
+                encoding="utf-8",
+            )
+            (vault / "Wiki" / "Issues" / "sample-bug.md").write_text(
+                (
+                    "---\n"
+                    "type: issue\n"
+                    "title: Sample Bug\n"
+                    "status: active\n"
+                    "confidence: verified\n"
+                    "outcome: resolved\n"
+                    "projects:\n"
+                    '  - "[[my-app]]"\n'
+                    "stack:\n"
+                    "  - python\n"
+                    "sources:\n"
+                    '  - "repo:my-app/pyproject.toml"\n'
+                    "updated: 2026-12-17\n"
+                    "summary: Fixed sample CLI path bug.\n"
+                    "---\n\n"
+                    "Root cause and fix details.\n"
+                ),
+                encoding="utf-8",
+            )
+
+            check_stale = self._run_cli(["sync-index", "--check"], env)
+            self.assertEqual(check_stale.returncode, 1, check_stale.stdout)
+
+            sync_res = self._run_cli(["sync-index"], env)
+            self.assertEqual(sync_res.returncode, 0, sync_res.stderr)
+
+            check_clean = self._run_cli(["sync-index", "--check"], env)
+            self.assertEqual(check_clean.returncode, 0, check_clean.stdout)
+
+            log_res = self._run_cli(["log", "issue", "Test", "--note", "Added sample bug"], env)
+            self.assertEqual(log_res.returncode, 0, log_res.stderr)
+            self.assertIn("issue | Test", (vault / "Wiki" / "log.md").read_text(encoding="utf-8"))
+
+            lint_res = self._run_cli(["lint", "--json"], env)
+            self.assertEqual(lint_res.returncode, 0, lint_res.stdout + lint_res.stderr)
+            lint_data = json.loads(lint_res.stdout)
+            self.assertTrue(lint_data["ok"], lint_data)
+
+            ctx_res = self._run_cli(["context", "--cwd", str(app_dir), "--json"], env)
+            self.assertEqual(ctx_res.returncode, 0, ctx_res.stderr)
+            ctx_data = json.loads(ctx_res.stdout)
+            self.assertEqual(ctx_data["mode"], "project")
+            self.assertEqual(ctx_data["repo"], "my-app")
+            self.assertIn("Sample Bug", ctx_data["markdown"])
+
+            commit_res = self._run_cli(["commit", "--scope", "auto", "--message", "wiki: test commit"], env)
+            self.assertEqual(commit_res.returncode, 0, commit_res.stderr)
+            self.assertEqual(self._git_log_count(vault), 2)
+
+    def test_hook_session_start_emits_strict_protojson(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            home = tmp_path / "home"
+            home.mkdir()
+            vault = tmp_path / "Notes"
+            dev_dir = tmp_path / "Developer"
+            app_dir = dev_dir / "my-app"
+            (app_dir / ".git").mkdir(parents=True)
+
+            env = self._sandbox_env(home, vault, dev_dir, tmp_path)
+            self.assertEqual(self._run_cli(["init"], env).returncode, 0)
+            (vault / "Projects" / "my-app.md").write_text(
+                "---\nsummary: My app summary.\n---\n",
+                encoding="utf-8",
+            )
+
+            payload = {
+                "cwd": str(app_dir),
+                "workspacePaths": [str(app_dir)],
+                "conversationId": "c1",
+            }
+            res = self._run_cli(["hook", "session-start"], env, stdin_text=json.dumps(payload))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+            self.assertEqual(set(data.keys()), {"injectSteps"})
+            self.assertIsInstance(data["injectSteps"], list)
+            self.assertEqual(len(data["injectSteps"]), 1)
+            step = data["injectSteps"][0]
+            self.assertEqual(set(step.keys()), {"systemMessage"})
+            self.assertEqual(set(step["systemMessage"].keys()), {"systemMessage"})
+            msg = step["systemMessage"]["systemMessage"]
+            self.assertIsInstance(msg, str)
+            self.assertIn("my-app", msg)
+
+    def test_hook_post_tool_use_and_stop_write_gated_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            home = tmp_path / "home"
+            home.mkdir()
+            vault = tmp_path / "Notes"
+            dev_dir = tmp_path / "Developer"
+            app_dir = dev_dir / "my-app"
+            (app_dir / ".git").mkdir(parents=True)
+            art_dir = tmp_path / "artifact"
+            art_dir.mkdir()
+
+            env = self._sandbox_env(home, vault, dev_dir, tmp_path)
+            self.assertEqual(self._run_cli(["init"], env).returncode, 0)
+            head_before = self._git_head(vault)
+
+            post_payload = {
+                "toolCall": {
+                    "name": "write_file",
+                    "args": {
+                        "Path": str(vault / "Wiki" / "Issues" / "bug.md"),
+                    },
+                },
+                "artifactDirectoryPath": str(art_dir),
+                "conversationId": "c1",
+            }
+            post_res = self._run_cli(
+                ["hook", "post-tool-use"],
+                env,
+                stdin_text=json.dumps(post_payload),
+            )
+            self.assertEqual(post_res.returncode, 0, post_res.stderr)
+            self.assertEqual(json.loads(post_res.stdout), {})
+            marker = art_dir / "scratch" / ".llm-wiki-touched"
+            self.assertTrue(marker.is_file())
+
+            # Create dirty Wiki/Issues/bug.md before Stop
+            (vault / "Wiki" / "Issues" / "bug.md").write_text(
+                (
+                    "---\n"
+                    "type: issue\n"
+                    "title: Bug Note\n"
+                    "status: active\n"
+                    "confidence: verified\n"
+                    "sources:\n"
+                    '  - "session:2026-12-17"\n'
+                    "updated: 2026-12-17\n"
+                    "summary: Bug tracked in stop hook test.\n"
+                    "---\n"
+                ),
+                encoding="utf-8",
+            )
+
+            stop_payload = {
+                "terminationReason": "NO_TOOL_CALL",
+                "continuationActive": False,
+                "cwd": str(app_dir),
+                "artifactDirectoryPath": str(art_dir),
+                "conversationId": "c1",
+            }
+            stop_res = self._run_cli(["hook", "stop"], env, stdin_text=json.dumps(stop_payload))
+            self.assertEqual(stop_res.returncode, 0, stop_res.stderr)
+            stop_out = json.loads(stop_res.stdout)
+            self.assertEqual(stop_out, {})
+            self.assertNotIn("decision", stop_out)
+            self.assertFalse(marker.exists())
+
+            index_text = (vault / "Wiki" / "index.md").read_text(encoding="utf-8")
+            self.assertIn("Wiki/Issues/bug|Bug Note", index_text)
+            head_after = self._git_head(vault)
+            self.assertNotEqual(head_after, head_before)
+
+            subject = subprocess.run(
+                ["git", "-C", str(vault), "log", "-1", "--pretty=%s"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertTrue(subject.startswith("wiki(auto): my-app ("), subject)
+
+            # Fallback TMPDIR marker when artifactDirectoryPath is absent + llm-wiki command detection
+            cmd_payload = {
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": 'llm-wiki log issue "CLI Touch"',
+                    },
+                },
+                "conversationId": "conv-fallback",
+            }
+            cmd_res = self._run_cli(["hook", "post-tool-use"], env, stdin_text=json.dumps(cmd_payload))
+            self.assertEqual(cmd_res.returncode, 0)
+            self.assertEqual(json.loads(cmd_res.stdout), {})
+            fallback_marker = tmp_path / "llm-wiki-touched-conv-fallback"
+            self.assertTrue(fallback_marker.is_file())
+
+    def test_hook_stop_noop_when_untouched_continuation_or_malformed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            home = tmp_path / "home"
+            home.mkdir()
+            vault = tmp_path / "Notes"
+            dev_dir = tmp_path / "Developer"
+            outside_dir = tmp_path / "outside"
+            outside_dir.mkdir()
+            art_dir = tmp_path / "artifact"
+            art_dir.mkdir()
+
+            env = self._sandbox_env(home, vault, dev_dir, tmp_path)
+            self.assertEqual(self._run_cli(["init"], env).returncode, 0)
+
+            head_before = self._git_head(vault)
+            index_before = (vault / "Wiki" / "index.md").read_text(encoding="utf-8")
+
+            # Dirty file in Projects/, NO touch marker, cwd outside vault
+            (vault / "Projects" / "human-edit.md").write_text(
+                "---\nsummary: Human edit in progress.\n---\n",
+                encoding="utf-8",
+            )
+            untouched_payload = {
+                "terminationReason": "NO_TOOL_CALL",
+                "continuationActive": False,
+                "cwd": str(outside_dir),
+                "artifactDirectoryPath": str(art_dir),
+                "conversationId": "c2",
+            }
+            res1 = self._run_cli(["hook", "stop"], env, stdin_text=json.dumps(untouched_payload))
+            self.assertEqual(res1.returncode, 0)
+            self.assertEqual(json.loads(res1.stdout), {})
+            self.assertEqual(self._git_head(vault), head_before)
+            self.assertEqual((vault / "Wiki" / "index.md").read_text(encoding="utf-8"), index_before)
+
+            # Create touch marker, then test continuationActive=true and USER_CANCELED
+            marker = art_dir / "scratch" / ".llm-wiki-touched"
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text("", encoding="utf-8")
+
+            cont_payload = {
+                "terminationReason": "NO_TOOL_CALL",
+                "continuationActive": True,
+                "cwd": str(outside_dir),
+                "artifactDirectoryPath": str(art_dir),
+                "conversationId": "c2",
+            }
+            res2 = self._run_cli(["hook", "stop"], env, stdin_text=json.dumps(cont_payload))
+            self.assertEqual(res2.returncode, 0)
+            self.assertEqual(json.loads(res2.stdout), {})
+            self.assertEqual(self._git_head(vault), head_before)
+            self.assertEqual((vault / "Wiki" / "index.md").read_text(encoding="utf-8"), index_before)
+            self.assertTrue(marker.exists())
+
+            canceled_payload = {
+                "terminationReason": "USER_CANCELED",
+                "continuationActive": False,
+                "cwd": str(outside_dir),
+                "artifactDirectoryPath": str(art_dir),
+                "conversationId": "c2",
+            }
+            res3 = self._run_cli(["hook", "stop"], env, stdin_text=json.dumps(canceled_payload))
+            self.assertEqual(res3.returncode, 0)
+            self.assertEqual(json.loads(res3.stdout), {})
+            self.assertEqual(self._git_head(vault), head_before)
+            self.assertEqual((vault / "Wiki" / "index.md").read_text(encoding="utf-8"), index_before)
+
+            # Malformed stdin to all three hooks must fail open with {} and exit 0
+            for hook_name in ("session-start", "post-tool-use", "stop"):
+                bad_res = self._run_cli(["hook", hook_name], env, stdin_text="not-json{")
+                self.assertEqual(bad_res.returncode, 0, f"{hook_name}: {bad_res.stderr}")
+                self.assertEqual(json.loads(bad_res.stdout), {}, f"{hook_name}: {bad_res.stdout}")
+
+    def test_cli_flags_lint_exit_code_and_hook_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            home = tmp_path / "home"
+            home.mkdir()
+            vault = home / "Notes"
+            dev_dir = tmp_path / "Developer"
+            dev_dir.mkdir()
+            art_dir = tmp_path / "art"
+            art_dir.mkdir()
+
+            # Omit LLM_WIKI_VAULT so vault defaults to ~/Notes under sandboxed HOME
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/local/bin"),
+                "HOME": str(home),
+                "LLM_WIKI_DEV_DIR": str(dev_dir),
+                "TMPDIR": str(tmp_path),
+                "GIT_AUTHOR_NAME": "Test User",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test User",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+
+            # Test --vault before and after subcommand, plus --no-git
+            alt_vault = tmp_path / "alt-vault"
+            res_no_git = self._run_cli(["--vault", str(alt_vault), "init", "--no-git"], env)
+            self.assertEqual(res_no_git.returncode, 0, res_no_git.stderr)
+            self.assertTrue((alt_vault / "Wiki" / "index.md").is_file())
+            self.assertFalse((alt_vault / ".git").exists())
+
+            # Initialize default ~/Notes vault with --dev-dir after subcommand
+            self.assertEqual(self._run_cli(["init", "--dev-dir", str(dev_dir)], env).returncode, 0)
+
+            # Unrelated toolCall must NOT create marker; ~/Notes reference MUST create marker
+            unrelated_post = {
+                "toolCall": {"name": "write_file", "args": {"Path": str(dev_dir / "app" / "main.py")}},
+                "artifactDirectoryPath": str(art_dir),
+                "conversationId": "c3",
+            }
+            self.assertEqual(
+                self._run_cli(["hook", "post-tool-use"], env, stdin_text=json.dumps(unrelated_post)).returncode,
+                0,
+            )
+            marker = art_dir / "scratch" / ".llm-wiki-touched"
+            self.assertFalse(marker.exists())
+
+            tilde_post = {
+                "toolCall": {"name": "write_file", "args": {"Path": "~/Notes/Wiki/Issues/tilde-bug.md"}},
+                "artifactDirectoryPath": str(art_dir),
+                "conversationId": "c3",
+            }
+            self.assertEqual(
+                self._run_cli(["hook", "post-tool-use"], env, stdin_text=json.dumps(tilde_post)).returncode,
+                0,
+            )
+            self.assertTrue(marker.is_file())
+
+            # Create orphan note -> lint must exit 1
+            (vault / "Wiki" / "Issues" / "tilde-bug.md").write_text(
+                (
+                    "---\n"
+                    "type: issue\n"
+                    "title: Tilde Bug\n"
+                    "status: active\n"
+                    "confidence: verified\n"
+                    "sources:\n"
+                    '  - "session:2026-12-17"\n'
+                    "updated: 2026-12-17\n"
+                    "summary: Orphan note to test lint exit 1.\n"
+                    "---\n"
+                ),
+                encoding="utf-8",
+            )
+            lint_fail = self._run_cli(["lint"], env)
+            self.assertEqual(lint_fail.returncode, 1)
+            self.assertIn("orphan-note", lint_fail.stdout)
+
+            # Stop with cwd inside vault (even without marker) commits auto changes
+            marker.unlink()
+            head_before = self._git_head(vault)
+            stop_in_vault = {
+                "terminationReason": "NO_TOOL_CALL",
+                "continuationActive": False,
+                "cwd": str(vault / "Wiki"),
+                "conversationId": "c3",
+            }
+            stop_res = self._run_cli(["hook", "stop"], env, stdin_text=json.dumps(stop_in_vault))
+            self.assertEqual(stop_res.returncode, 0)
+            self.assertEqual(json.loads(stop_res.stdout), {})
+            self.assertNotEqual(self._git_head(vault), head_before)
+
+
 if __name__ == "__main__":
     unittest.main()
