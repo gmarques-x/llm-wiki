@@ -1,0 +1,20 @@
+{
+  "name": "llm-wiki",
+  "displayName": "LLM Wiki",
+  "version": "0.1.0",
+  "description": "Compounding personal developer wiki for Obsidian: injects project- and stack-aware memory on session start, enforces anti-slop capture rules, and auto-syncs and commits wiki updates.",
+  "category": "Productivity",
+  "keywords": [
+    "wiki",
+    "obsidian",
+    "knowledge-base",
+    "memory",
+    "notes"
+  ],
+  "license": "MIT",
+  "suggestedPrompts": [
+    "Ingest the new source in ~/Notes/Wiki/Raw/ and integrate it into the wiki",
+    "Run a two-stage lint and semantic audit on ~/Notes/Wiki/",
+    "Capture a retro and reusable patterns from my current project"
+  ]
+}
