@@ -234,7 +234,8 @@ def _cmd_log(args: argparse.Namespace) -> int:
 
 def _cmd_commit(args: argparse.Namespace) -> int:
     config = load_config(vault=args.vault, dev_dir=args.dev_dir)
-    result = commit_vault(config.vault, message=args.message, scope=args.scope)
+    with vault_lock(config.vault):
+        result = commit_vault(config.vault, message=args.message, scope=args.scope)
     if result["committed"]:
         print(f"Committed {len(result['files'])} file(s): {result['commit_sha']}")
     else:
