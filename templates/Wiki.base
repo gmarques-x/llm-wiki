@@ -1,0 +1,95 @@
+filters:
+  and:
+    - 'file.ext == "md"'
+    - or:
+        - 'file.inFolder("Wiki/Issues")'
+        - 'file.inFolder("Wiki/Design")'
+        - 'file.inFolder("Wiki/Patterns")'
+
+properties:
+  note.type:
+    displayName: "Type"
+  note.status:
+    displayName: "Status"
+  note.confidence:
+    displayName: "Confidence"
+  note.outcome:
+    displayName: "Outcome"
+  note.stack:
+    displayName: "Stack"
+  note.projects:
+    displayName: "Projects"
+  note.updated:
+    displayName: "Updated"
+  note.summary:
+    displayName: "Summary"
+
+views:
+  - type: table
+    name: "All Wiki"
+    sort:
+      - property: note.updated
+        direction: DESC
+      - property: file.name
+        direction: ASC
+    order:
+      - file.name
+      - note.type
+      - note.status
+      - note.confidence
+      - note.outcome
+      - note.stack
+      - note.projects
+      - note.updated
+      - note.summary
+  - type: table
+    name: "Issues"
+    filters: 'file.inFolder("Wiki/Issues")'
+    sort:
+      - property: note.updated
+        direction: DESC
+      - property: file.name
+        direction: ASC
+    order:
+      - file.name
+      - note.status
+      - note.confidence
+      - note.outcome
+      - note.stack
+      - note.projects
+      - note.updated
+      - note.summary
+  - type: table
+    name: "Design Refs"
+    filters: 'file.inFolder("Wiki/Design")'
+    sort:
+      - property: note.updated
+        direction: DESC
+      - property: file.name
+        direction: ASC
+    order:
+      - file.name
+      - note.status
+      - note.confidence
+      - note.outcome
+      - note.stack
+      - note.projects
+      - note.updated
+      - note.summary
+  - type: table
+    name: "Patterns"
+    filters: 'file.inFolder("Wiki/Patterns")'
+    sort:
+      - property: note.updated
+        direction: DESC
+      - property: file.name
+        direction: ASC
+    order:
+      - file.name
+      - note.status
+      - note.confidence
+      - note.outcome
+      - note.stack
+      - note.projects
+      - note.updated
+      - note.summary
