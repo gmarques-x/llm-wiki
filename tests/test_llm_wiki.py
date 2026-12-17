@@ -575,5 +575,472 @@ class TestVault(unittest.TestCase):
                 pass
 
 
+class TestContext(unittest.TestCase):
+    def test_infer_repo_stack_detects_common_ecosystems(self) -> None:
+        from llm_wiki.context import infer_repo_stack
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            swift_repo = tmp_path / "swift-app"
+            swift_repo.mkdir()
+            (swift_repo / "Package.swift").write_text("// swift-tools-version:5.9\n", encoding="utf-8")
+            (swift_repo / ".build").mkdir()
+            (swift_repo / ".build" / "ignored.py").write_text("print(1)\n", encoding="utf-8")
+            (swift_repo / "node_modules").mkdir()
+            (swift_repo / "node_modules" / "package.json").write_text("{}", encoding="utf-8")
+            swift_stack = infer_repo_stack(swift_repo)
+            self.assertIn("swift", swift_stack)
+            self.assertIn("macos", swift_stack)
+            self.assertNotIn("python", swift_stack)
+            self.assertNotIn("node", swift_stack)
+
+            web_repo = tmp_path / "web-app"
+            web_repo.mkdir()
+            (web_repo / "package.json").write_text('{"name":"web-app"}', encoding="utf-8")
+            (web_repo / "tsconfig.json").write_text("{}", encoding="utf-8")
+            web_stack = infer_repo_stack(web_repo)
+            self.assertIn("web", web_stack)
+            self.assertIn("node", web_stack)
+            self.assertIn("typescript", web_stack)
+
+            godot_repo = tmp_path / "godot-game"
+            godot_repo.mkdir()
+            (godot_repo / "project.godot").write_text("[application]\n", encoding="utf-8")
+            godot_stack = infer_repo_stack(godot_repo)
+            self.assertIn("game", godot_stack)
+            self.assertIn("godot", godot_stack)
+
+            py_shell_repo = tmp_path / "tooling"
+            py_shell_repo.mkdir()
+            (py_shell_repo / "install.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+            (py_shell_repo / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+            py_shell_stack = infer_repo_stack(py_shell_repo)
+            self.assertIn("shell", py_shell_stack)
+            self.assertIn("python", py_shell_stack)
+
+    def test_build_context_project_vault_and_outside_modes(self) -> None:
+        from llm_wiki.config import WikiConfig
+        from llm_wiki.context import build_context
+        from llm_wiki.index import append_log
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            vault = tmp_path / "Notes"
+            dev_dir = tmp_path / "Developer"
+            (vault / "Projects").mkdir(parents=True)
+            (vault / "Wiki" / "Issues").mkdir(parents=True)
+            (vault / "Wiki" / "Design").mkdir(parents=True)
+            (vault / "Wiki" / "Patterns").mkdir(parents=True)
+            (vault / "Inbox").mkdir(parents=True)
+            (vault / "Inbox" / "clip-1.md").write_text("idea 1\n", encoding="utf-8")
+            (vault / "Inbox" / "clip-2.txt").write_text("idea 2\n", encoding="utf-8")
+
+            repo_dir = dev_dir / "my-app"
+            repo_dir.mkdir(parents=True)
+            (repo_dir / "Package.swift").write_text("// swift\n", encoding="utf-8")
+
+            (vault / "Projects" / "my-app.md").write_text(
+                (
+                    "---\n"
+                    "stack: [swift, macos]\n"
+                    "summary: Native macOS menu bar utility.\n"
+                    "---\n\n"
+                    "# my-app\n\n"
+                    "## Guardrails\n"
+                    "- Always sign helper binaries with the local cert.\n\n"
+                    "## What Went Well / What Didn't\n"
+                    "- Direct SwiftPM build worked cleanly; ad-hoc signing broke TCC.\n"
+                ),
+                encoding="utf-8",
+            )
+
+            (vault / "Wiki" / "Issues" / "direct-tcc-fix.md").write_text(
+                (
+                    "---\n"
+                    "type: issue\n"
+                    "title: Direct TCC Fix\n"
+                    "status: active\n"
+                    "confidence: verified\n"
+                    "projects:\n"
+                    '  - "[[my-app]]"\n'
+                    "stack: [swift, macos]\n"
+                    "sources:\n"
+                    '  - "repo:my-app/Package.swift"\n'
+                    "updated: 2026-12-17\n"
+                    "summary: Sign with stable local cert to preserve TCC grants.\n"
+                    "---\n"
+                ),
+                encoding="utf-8",
+            )
+            (vault / "Wiki" / "Issues" / "swift-stack-only.md").write_text(
+                (
+                    "---\n"
+                    "type: issue\n"
+                    "title: Swift Stack Only\n"
+                    "status: active\n"
+                    "confidence: verified\n"
+                    "projects: []\n"
+                    "stack: [swift]\n"
+                    "sources:\n"
+                    '  - "repo:other/Package.swift"\n'
+                    "updated: 2026-12-17\n"
+                    "summary: SwiftPM cache tip.\n"
+                    "---\n"
+                ),
+                encoding="utf-8",
+            )
+            (vault / "Wiki" / "Issues" / "godot-unrelated.md").write_text(
+                (
+                    "---\n"
+                    "type: issue\n"
+                    "title: Godot Unrelated\n"
+                    "status: active\n"
+                    "confidence: verified\n"
+                    "projects: []\n"
+                    "stack: [godot]\n"
+                    "sources:\n"
+                    '  - "repo:game/project.godot"\n'
+                    "updated: 2026-12-17\n"
+                    "summary: Godot tilemap quirk.\n"
+                    "---\n"
+                ),
+                encoding="utf-8",
+            )
+
+            append_log(vault, "issue", "Direct TCC Fix", note="Captured signing fix", date_str="2026-12-17")
+
+            cfg = WikiConfig(vault=vault, dev_dir=dev_dir)
+
+            # 1. Project mode
+            proj_res = build_context(cfg, repo_dir)
+            self.assertEqual(proj_res["mode"], "project")
+            self.assertEqual(proj_res["repo"], "my-app")
+            self.assertIn("swift", proj_res["stack"])
+            self.assertIn("macos", proj_res["stack"])
+            self.assertFalse(proj_res["truncated"])
+            md = proj_res["markdown"]
+            self.assertIn("Native macOS menu bar utility.", md)
+            self.assertIn("Always sign helper binaries with the local cert.", md)
+            self.assertIn("Direct SwiftPM build worked cleanly", md)
+            self.assertLess(md.index("Direct TCC Fix"), md.index("Swift Stack Only"))
+            if "Godot Unrelated" in md:
+                self.assertLess(md.index("Swift Stack Only"), md.index("Godot Unrelated"))
+
+            # 2. Vault mode
+            vault_res = build_context(cfg, vault)
+            self.assertEqual(vault_res["mode"], "vault")
+            self.assertIsNone(vault_res["repo"])
+            vmd = vault_res["markdown"]
+            self.assertIn("Projects", vmd)
+            self.assertIn("Issues", vmd)
+            self.assertIn("Direct TCC Fix", vmd)
+            self.assertIn("Inbox", vmd)
+            self.assertIn("2", vmd)
+
+            # 3. Outside mode
+            outside_res = build_context(cfg, Path("/tmp"))
+            self.assertEqual(outside_res["mode"], "outside")
+            self.assertIsNone(outside_res["repo"])
+            self.assertLessEqual(len(outside_res["markdown"]), 300)
+
+    def test_build_context_respects_budget_on_large_vault(self) -> None:
+        from llm_wiki.config import WikiConfig
+        from llm_wiki.context import build_context
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            vault = tmp_path / "Notes"
+            dev_dir = tmp_path / "Developer"
+            (vault / "Projects").mkdir(parents=True)
+            (vault / "Wiki" / "Issues").mkdir(parents=True)
+            repo_dir = dev_dir / "my-app"
+            repo_dir.mkdir(parents=True)
+            (repo_dir / "Package.swift").write_text("// swift\n", encoding="utf-8")
+
+            (vault / "Projects" / "my-app.md").write_text(
+                (
+                    "---\n"
+                    "stack: [swift, macos]\n"
+                    "summary: Core project summary stays intact.\n"
+                    "---\n\n"
+                    "## Guardrails\n"
+                    "- NEVER skip local codesign on release builds.\n"
+                ),
+                encoding="utf-8",
+            )
+
+            filler = "Verbose diagnostic details about Swift concurrency and macOS entitlements. " * 7
+            for idx in range(160):
+                note_path = vault / "Wiki" / "Issues" / f"issue-{idx:03d}.md"
+                note_path.write_text(
+                    (
+                        "---\n"
+                        "type: issue\n"
+                        f"title: Verbose Swift Issue {idx:03d}\n"
+                        "status: active\n"
+                        "confidence: verified\n"
+                        "stack: [swift, macos]\n"
+                        "sources:\n"
+                        '  - "repo:my-app/Package.swift"\n'
+                        "updated: 2026-12-17\n"
+                        f"summary: Issue {idx:03d} — {filler[:450]}\n"
+                        "---\n"
+                    ),
+                    encoding="utf-8",
+                )
+
+            cfg = WikiConfig(vault=vault, dev_dir=dev_dir, budget_chars=4000)
+            res = build_context(cfg, repo_dir, budget_chars=4000)
+            self.assertLessEqual(len(res["markdown"]), 4000)
+            self.assertTrue(res["truncated"])
+            self.assertIn("my-app", res["markdown"])
+            self.assertIn("NEVER skip local codesign on release builds.", res["markdown"])
+
+
+class TestLint(unittest.TestCase):
+    def _init_git_vault(self, vault: Path) -> None:
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test User",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test User",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "-C", str(vault), "init"], check=True, capture_output=True, env=env)
+        subprocess.run(["git", "-C", str(vault), "add", "-A"], check=True, capture_output=True, env=env)
+        subprocess.run(
+            ["git", "-C", str(vault), "-c", "commit.gpgsign=false", "commit", "-m", "init"],
+            check=True,
+            capture_output=True,
+            env=env,
+        )
+
+    def test_lint_vault_detects_broken_links_orphans_schema_duplicates_index_and_raw(self) -> None:
+        from llm_wiki.config import WikiConfig
+        from llm_wiki.index import append_log, sync_index
+        from llm_wiki.lint import LintFinding, lint_vault
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            vault = tmp_path / "Notes"
+            dev_dir = tmp_path / "Developer"
+            (vault / "Projects").mkdir(parents=True)
+            (vault / "Wiki" / "Issues").mkdir(parents=True)
+            (vault / "Wiki" / "Design").mkdir(parents=True)
+            (vault / "Wiki" / "Patterns").mkdir(parents=True)
+            (vault / "Wiki" / "Raw").mkdir(parents=True)
+            (dev_dir / "dotfiles" / ".git").mkdir(parents=True)
+            (dev_dir / "uncataloged-repo" / ".git").mkdir(parents=True)
+
+            (vault / "Projects" / "dotfiles.md").write_text(
+                (
+                    "---\n"
+                    "summary: Dotfiles project.\n"
+                    "---\n\n"
+                    "## Guardrails\n"
+                    "- Keep [[dotfiles#Guardrails|guardrails]] concise.\n"
+                    "- See [[TCC Cert]] and [[dup-a]] and [[dup-b]] and [[broken-and-bad]].\n\n"
+                    "```markdown\n"
+                    "[[code-fake]]\n"
+                    "```\n\n"
+                    "Inline `[[inline-fake]]` should also be ignored.\n"
+                ),
+                encoding="utf-8",
+            )
+
+            (vault / "Wiki" / "Issues" / "tcc-cert-issue.md").write_text(
+                (
+                    "---\n"
+                    "type: issue\n"
+                    "title: Local TCC Cert\n"
+                    "status: active\n"
+                    "confidence: verified\n"
+                    "outcome: resolved\n"
+                    "projects:\n"
+                    '  - "[[dotfiles]]"\n'
+                    "sources:\n"
+                    '  - "repo:dotfiles/apps/build.sh"\n'
+                    "aliases:\n"
+                    '  - "TCC Cert"\n'
+                    "updated: 2026-12-17\n"
+                    "summary: Use persistent local signing cert.\n"
+                    "---\n"
+                ),
+                encoding="utf-8",
+            )
+
+            (vault / "Wiki" / "Patterns" / "orphan-pat.md").write_text(
+                (
+                    "---\n"
+                    "type: pattern\n"
+                    "title: Orphan Pattern\n"
+                    "status: active\n"
+                    "confidence: verified\n"
+                    "outcome: worked\n"
+                    "sources:\n"
+                    '  - "session:2026-12-17"\n'
+                    "updated: 2026-12-17\n"
+                    "summary: Nobody links here except index and log.\n"
+                    "---\n"
+                ),
+                encoding="utf-8",
+            )
+
+            (vault / "Wiki" / "Issues" / "broken-and-bad.md").write_text(
+                (
+                    "---\n"
+                    "type: issue\n"
+                    "title: Broken And Bad\n"
+                    "status: active\n"
+                    "confidence: verified\n"
+                    "sources: []\n"
+                    "updated: 2026-12-17\n"
+                    'summary: ""\n'
+                    "---\n\n"
+                    "Links to [[does-not-exist]].\n"
+                ),
+                encoding="utf-8",
+            )
+
+            (vault / "Wiki" / "Design" / "dup-a.md").write_text(
+                (
+                    "---\n"
+                    "type: design\n"
+                    "title: Shared Title\n"
+                    "status: active\n"
+                    "confidence: verified\n"
+                    "sources:\n"
+                    '  - "session:2026-12-17"\n'
+                    "aliases:\n"
+                    '  - "Shared Alias"\n'
+                    "updated: 2026-12-17\n"
+                    "summary: First note.\n"
+                    "---\n"
+                ),
+                encoding="utf-8",
+            )
+            (vault / "Wiki" / "Design" / "dup-b.md").write_text(
+                (
+                    "---\n"
+                    "type: design\n"
+                    "title: Shared Title\n"
+                    "status: active\n"
+                    "confidence: verified\n"
+                    "sources:\n"
+                    '  - "session:2026-12-17"\n'
+                    "aliases:\n"
+                    '  - "Shared Alias"\n'
+                    "updated: 2026-12-17\n"
+                    "summary: Second note.\n"
+                    "---\n"
+                ),
+                encoding="utf-8",
+            )
+
+            raw_spec = vault / "Wiki" / "Raw" / "spec.md"
+            raw_spec.write_text("# Original Spec\n", encoding="utf-8")
+
+            # Sync index & log before adding one extra note so index becomes stale,
+            # while orphan-pat is present in index.md and log.md.
+            sync_index(vault)
+            append_log(vault, "pattern", "Orphan Pattern", note="Added [[orphan-pat]]", date_str="2026-12-17")
+            self._init_git_vault(vault)
+
+            # Modify tracked raw file and make index stale
+            raw_spec.write_text("# Tampered Spec\n", encoding="utf-8")
+            (vault / "Wiki" / "Patterns" / "extra-new.md").write_text(
+                (
+                    "---\n"
+                    "type: pattern\n"
+                    "title: Extra New\n"
+                    "status: active\n"
+                    "confidence: verified\n"
+                    "sources:\n"
+                    '  - "session:2026-12-17"\n'
+                    "updated: 2026-12-17\n"
+                    "summary: Added after last index sync.\n"
+                    "---\n"
+                ),
+                encoding="utf-8",
+            )
+
+            cfg = WikiConfig(vault=vault, dev_dir=dev_dir)
+            res = lint_vault(cfg)
+            self.assertFalse(res["ok"])
+            self.assertGreater(res["errors"], 0)
+            self.assertGreater(res["warnings"], 0)
+            self.assertGreater(res["infos"], 0)
+
+            sample = LintFinding(severity="info", code="x", path="y", message="z")
+            self.assertEqual(sample.code, "x")
+
+            findings = res["findings"]
+            codes_by_path = {(f["severity"], f["code"], f["path"]) for f in findings}
+            codes_only = {(f["severity"], f["code"]) for f in findings}
+
+            self.assertIn(("error", "broken-link", "Wiki/Issues/broken-and-bad.md"), codes_by_path)
+            self.assertIn(("warning", "orphan-note", "Wiki/Patterns/orphan-pat.md"), codes_by_path)
+            self.assertIn(("error", "invalid-frontmatter", "Wiki/Issues/broken-and-bad.md"), codes_by_path)
+            self.assertIn(("warning", "duplicate-alias"), codes_only)
+            self.assertIn(("warning", "index-out-of-sync", "Wiki/index.md"), codes_by_path)
+            self.assertIn(("info", "uncataloged-project"), codes_only)
+            self.assertIn(("warning", "raw-modified", "Wiki/Raw/spec.md"), codes_by_path)
+
+            # Ensure valid links & fenced/inline code links produced zero broken-link findings
+            broken_msgs = [f["message"] for f in findings if f["code"] == "broken-link"]
+            self.assertTrue(all("code-fake" not in m for m in broken_msgs))
+            self.assertTrue(all("inline-fake" not in m for m in broken_msgs))
+            self.assertTrue(all("TCC Cert" not in m for m in broken_msgs))
+            self.assertTrue(all("dotfiles" not in m for m in broken_msgs))
+
+    def test_lint_vault_clean_returns_ok_true(self) -> None:
+        from llm_wiki.config import WikiConfig
+        from llm_wiki.index import sync_index
+        from llm_wiki.lint import lint_vault
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            vault = tmp_path / "Notes"
+            dev_dir = tmp_path / "Developer"
+            (vault / "Projects").mkdir(parents=True)
+            (vault / "Wiki" / "Issues").mkdir(parents=True)
+            (vault / "Attachments").mkdir(parents=True)
+            (dev_dir / "my-app" / ".git").mkdir(parents=True)
+
+            (vault / "Attachments" / "diagram.png").write_bytes(b"\x89PNG\r\n")
+            (vault / "Projects" / "my-app.md").write_text(
+                "---\nsummary: Clean app.\n---\n\nSee [[clean-issue]].\n",
+                encoding="utf-8",
+            )
+            (vault / "Wiki" / "Issues" / "clean-issue.md").write_text(
+                (
+                    "---\n"
+                    "type: issue\n"
+                    "title: Clean Issue\n"
+                    "status: active\n"
+                    "confidence: verified\n"
+                    "outcome: resolved\n"
+                    "projects:\n"
+                    '  - "[[my-app]]"\n'
+                    "sources:\n"
+                    '  - "repo:my-app/README.md"\n'
+                    "updated: 2026-12-17\n"
+                    "summary: Cleanly documented issue.\n"
+                    "---\n\n"
+                    "![[diagram.png]]\n"
+                ),
+                encoding="utf-8",
+            )
+            sync_index(vault)
+
+            res = lint_vault(WikiConfig(vault=vault, dev_dir=dev_dir))
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["errors"], 0)
+            self.assertEqual(res["warnings"], 0)
+            self.assertEqual(res["infos"], 0)
+            self.assertEqual(res["findings"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
