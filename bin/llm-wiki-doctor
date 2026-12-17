@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# Read-only health check for llm-wiki (standalone or via ~/.config/dotfiles/doctor.d/).
+set -uo pipefail
+
+# Resolve repo root even when invoked through ~/.config/dotfiles/doctor.d/llm-wiki symlink.
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+while [ -L "$SCRIPT_PATH" ]; do
+  LINK_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+  SCRIPT_PATH="$(readlink "$SCRIPT_PATH")"
+  case "$SCRIPT_PATH" in
+    /*) ;;
+    *) SCRIPT_PATH="$LINK_DIR/$SCRIPT_PATH" ;;
+  esac
+done
+REPO_DIR="$(cd -P "$(dirname "$SCRIPT_PATH")/.." && pwd)"
+
+if [ -t 1 ]; then
+  B=$'\033[1m' DIM=$'\033[2m' G=$'\033[32m' Y=$'\033[33m' C=$'\033[36m' N=$'\033[0m'
+else
+  B="" DIM="" G="" Y="" C="" N=""
+fi
+
+OK_N=0
+WARN_N=0
+
+ok()   { OK_N=$((OK_N + 1)); printf '  %s✓%s %s\n' "$G" "$N" "$1"; }
+warn() { WARN_N=$((WARN_N + 1)); printf '  %s!%s %s\n' "$Y" "$N" "$1"; }
+info() { printf '  %s·%s %s\n' "$DIM" "$N" "$1"; }
+
+pretty() { printf '%s' "${1/#"$HOME"/\~}"; }
+
+check_skill_link() {
+  local label="$1" dir="$2"
+  local expected="$REPO_DIR/plugin/skills/llm-wiki"
+  if [ -L "$dir" ]; then
+    warn "$label: $(pretty "$dir") is a directory symlink (expected per-skill symlink)"
+    return
+  fi
+  if [ ! -d "$dir" ]; then
+    warn "$label: $(pretty "$dir") missing"
+    return
+  fi
+  local dest="$dir/llm-wiki"
+  if [ -L "$dest" ] && [ -d "$dest" ] && [ "$dest" -ef "$expected" ]; then
+    ok "$label: $(pretty "$dest") linked"
+  elif [ -L "$dest" ]; then
+    warn "$label: $(pretty "$dest") broken or does not point to llm-wiki"
+  else
+    warn "$label: $(pretty "$dest") missing"
+  fi
+}
+
+printf '%sllm-wiki%s (%s)\n' "$B$C" "$N" "$(pretty "$REPO_DIR")"
+
+# 1. CLI symlink (~/.local/bin/llm-wiki)
+CLI_LINK="$HOME/.local/bin/llm-wiki"
+CLI_TARGET="$REPO_DIR/bin/llm-wiki"
+if [ -L "$CLI_LINK" ] && [ -x "$CLI_LINK" ] && [ "$CLI_LINK" -ef "$CLI_TARGET" ]; then
+  ok "CLI: ~/.local/bin/llm-wiki linked"
+elif [ -L "$CLI_LINK" ] || [ -e "$CLI_LINK" ]; then
+  warn "CLI: ~/.local/bin/llm-wiki does not point to $(pretty "$CLI_TARGET")"
+else
+  warn "CLI: ~/.local/bin/llm-wiki missing (run ./install.sh)"
+fi
+
+# 2. Antigravity / Gemini plugin symlink + read-only config.json check
+if [ -d "$HOME/.gemini" ]; then
+  PLUGINS_DIR="$HOME/.gemini/config/plugins"
+  PLUGIN_LINK="$PLUGINS_DIR/llm-wiki"
+  if [ -L "$PLUGINS_DIR" ]; then
+    warn "Gemini: $(pretty "$PLUGINS_DIR") is a directory symlink (expected per-plugin symlink)"
+  elif [ -L "$PLUGIN_LINK" ] && [ -d "$PLUGIN_LINK" ] && [ "$PLUGIN_LINK" -ef "$REPO_DIR/plugin" ]; then
+    ok "Gemini plugin: ~/.gemini/config/plugins/llm-wiki linked"
+  elif [ -L "$PLUGIN_LINK" ] || [ -e "$PLUGIN_LINK" ]; then
+    warn "Gemini plugin: ~/.gemini/config/plugins/llm-wiki broken or not owned by llm-wiki"
+  else
+    warn "Gemini plugin: ~/.gemini/config/plugins/llm-wiki missing"
+  fi
+
+  GEMINI_CFG="$HOME/.gemini/config/config.json"
+  if [ -f "$GEMINI_CFG" ]; then
+    CFG_RC=0
+    python3 -B -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+plugins = data.get("plugins")
+if isinstance(plugins, dict):
+    entry = plugins.get("llm-wiki")
+    if isinstance(entry, dict) and entry.get("enabled") is False:
+        sys.exit(3)
+sys.exit(0)
+' "$GEMINI_CFG" || CFG_RC=$?
+    case "$CFG_RC" in
+      0) ok "Gemini config: llm-wiki enabled" ;;
+      3) warn "Gemini config: llm-wiki is disabled in ~/.gemini/config/config.json (run: agy plugin enable llm-wiki)" ;;
+      *) warn "Gemini config: ~/.gemini/config/config.json is unreadable or invalid JSON" ;;
+    esac
+  else
+    info "Gemini config: ~/.gemini/config/config.json not present (plugins enabled by default)"
+  fi
+else
+  info "Gemini: ~/.gemini not detected"
+fi
+
+# 3. Optional Claude Code & Codex skill symlinks
+if [ -d "$HOME/.claude" ]; then
+  check_skill_link "Claude skill" "$HOME/.claude/skills"
+fi
+
+if [ -d "$HOME/.codex" ] || [ -d "$HOME/.agents/skills" ]; then
+  check_skill_link "Codex skill" "$HOME/.agents/skills"
+fi
+
+# 4. Dotfiles doctor.d symlink
+XDG_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}"
+DOCTOR_LINK="$XDG_CONFIG/dotfiles/doctor.d/llm-wiki"
+if [ -L "$DOCTOR_LINK" ] && [ "$DOCTOR_LINK" -ef "$REPO_DIR/bin/llm-wiki-doctor" ]; then
+  ok "Doctor hook: $(pretty "$DOCTOR_LINK") registered"
+elif [ -L "$DOCTOR_LINK" ] || [ -e "$DOCTOR_LINK" ]; then
+  warn "Doctor hook: $(pretty "$DOCTOR_LINK") broken or does not point to llm-wiki-doctor"
+else
+  info "Doctor hook: not registered at $(pretty "$DOCTOR_LINK")"
+fi
+
+# 5. Vault resolution, structure, Git config, and read-only lint summary
+VAULT_DIR="$(PYTHONPATH="$REPO_DIR/lib${PYTHONPATH:+:$PYTHONPATH}" python3 -B -c 'from llm_wiki.config import load_config; print(load_config().vault)' 2>/dev/null || true)"
+if [ -z "$VAULT_DIR" ]; then
+  warn "Vault: unable to resolve vault directory"
+elif [ ! -d "$VAULT_DIR" ]; then
+  warn "Vault: $(pretty "$VAULT_DIR") missing (run: llm-wiki init)"
+else
+  ok "Vault: $(pretty "$VAULT_DIR")"
+
+  MISSING_SCHEMA=()
+  for rel in "Wiki/index.md" "Wiki/log.md" "Wiki/SCHEMA.md" "Wiki.base"; do
+    if [ ! -f "$VAULT_DIR/$rel" ]; then
+      MISSING_SCHEMA+=("$rel")
+    fi
+  done
+  if [ "${#MISSING_SCHEMA[@]}" -eq 0 ]; then
+    ok "Vault structure: Wiki/{index.md,log.md,SCHEMA.md} and Wiki.base present"
+  else
+    warn "Vault structure: missing ${MISSING_SCHEMA[*]} (run: llm-wiki init)"
+  fi
+
+  if [ -d "$VAULT_DIR/.git" ]; then
+    GPGSIGN="$(git -C "$VAULT_DIR" config --local --get commit.gpgsign 2>/dev/null || true)"
+    if [ "$GPGSIGN" = "false" ]; then
+      ok "Vault Git: initialized (commit.gpgsign=false)"
+    else
+      warn "Vault Git: local commit.gpgsign is not false in $(pretty "$VAULT_DIR") (auto-commits may hang)"
+    fi
+  else
+    warn "Vault Git: not initialized in $(pretty "$VAULT_DIR")"
+  fi
+
+  LINT_JSON=""
+  LINT_JSON="$("$REPO_DIR/bin/llm-wiki" lint --json 2>/dev/null)" || true
+  if [ -n "$LINT_JSON" ]; then
+    LINT_COUNTS="$(python3 -B -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+    print(int(d.get("errors", 0)), int(d.get("warnings", 0)), int(d.get("infos", 0)))
+except Exception:
+    print("parse_error")
+' <<<"$LINT_JSON" 2>/dev/null || printf 'parse_error')"
+    case "$LINT_COUNTS" in
+      [0-9]*\ [0-9]*\ [0-9]*)
+        IFS=' ' read -r L_ERR L_WARN L_INFO <<<"$LINT_COUNTS"
+        if [ "$L_ERR" -eq 0 ] && [ "$L_WARN" -eq 0 ]; then
+          ok "Vault lint: 0 error(s), 0 warning(s), $L_INFO info(s)"
+        else
+          warn "Vault lint: $L_ERR error(s), $L_WARN warning(s), $L_INFO info(s) (run: llm-wiki lint)"
+        fi
+        ;;
+      *)
+        warn "Vault lint: failed to parse llm-wiki lint --json output"
+        ;;
+    esac
+  else
+    warn "Vault lint: failed to run llm-wiki lint --json"
+  fi
+fi
+
+if [ "$WARN_N" -gt 0 ]; then
+  exit 1
+fi
+exit 0
