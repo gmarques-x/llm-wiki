@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from llm_wiki.config import WikiConfig
-from llm_wiki.parser import Note, extract_section, extract_summary_callout, parse_note
+from llm_wiki.parser import Note, extract_callout, extract_section, extract_summary_callout, parse_note
 
 _SKIP_DIRS = frozenset({".git", "node_modules", ".build"})
 
@@ -357,12 +357,21 @@ def _build_vault_digest(vault: Path, budget: int) -> tuple[str, bool]:
     return result, truncated
 
 
+def _merge_stacks(inferred: list[str], proj_stack: list[str]) -> list[str]:
+    merged: dict[str, str] = {}
+    for tag in [*inferred, *proj_stack]:
+        cleaned = tag.strip()
+        if cleaned:
+            merged.setdefault(cleaned.lower(), cleaned)
+    return sorted(merged.values(), key=str.lower)
+
+
 def _build_project_digest(
     vault: Path,
     repo: str,
     stack: list[str],
     budget: int,
-) -> tuple[str, bool]:
+) -> tuple[str, bool, list[str]]:
     proj_note = _find_project_note(vault, repo)
     proj_stack: list[str] = []
     summary = ""
@@ -377,9 +386,12 @@ def _build_project_digest(
         if not summary:
             summary = _collapse_ws(extract_summary_callout(proj_note.body))
         guardrails = extract_section(proj_note.body, "Guardrails")
+        if not guardrails:
+            guardrails = extract_callout(proj_note.body, "Guardrails")
         retro = extract_section(proj_note.body, "What Went Well / What Didn't")
 
-    stack_display = ", ".join(stack) if stack else (", ".join(proj_stack) if proj_stack else "unknown")
+    merged_stack = _merge_stacks(stack, proj_stack)
+    stack_display = ", ".join(merged_stack) if merged_stack else "unknown"
     header = f"# LLM Wiki Context: {repo}\nMode: project | Stack: {stack_display} | Vault: {vault}"
 
     project_blocks: list[str] = []
@@ -453,7 +465,7 @@ def _build_project_digest(
     if len(result) > budget:
         result, did_clip = _clip_text(result, budget)
         truncated = truncated or did_clip
-    return result, truncated
+    return result, truncated, merged_stack
 
 
 def build_context(
@@ -484,12 +496,14 @@ def build_context(
     if resolved_cwd != resolved_dev and resolved_cwd.is_relative_to(resolved_dev):
         repo = resolved_cwd.relative_to(resolved_dev).parts[0]
         repo_dir = resolved_dev / repo
-        stack = infer_repo_stack(repo_dir)
-        markdown, truncated = _build_project_digest(resolved_vault, repo, stack, budget)
+        inferred_stack = infer_repo_stack(repo_dir)
+        markdown, truncated, merged_stack = _build_project_digest(
+            resolved_vault, repo, inferred_stack, budget
+        )
         return {
             "mode": "project",
             "repo": repo,
-            "stack": stack,
+            "stack": merged_stack,
             "markdown": markdown,
             "truncated": truncated,
         }

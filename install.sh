@@ -77,7 +77,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --vault)
       shift
-      [ "$#" -gt 0 ] || { printf 'install.sh: --vault requires a directory\n' >&2; exit 2; }
+      [ "$#" -gt 0 ] && [ -n "$1" ] || { printf 'install.sh: --vault requires a directory\n' >&2; exit 2; }
       VAULT_ARG="$1"
       ;;
     --vault=*)
@@ -86,7 +86,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --dev-dir)
       shift
-      [ "$#" -gt 0 ] || { printf 'install.sh: --dev-dir requires a directory\n' >&2; exit 2; }
+      [ "$#" -gt 0 ] && [ -n "$1" ] || { printf 'install.sh: --dev-dir requires a directory\n' >&2; exit 2; }
       DEV_DIR_ARG="$1"
       ;;
     --dev-dir=*)
@@ -102,6 +102,11 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
+if [ "$DEMO_FLAG" = 1 ] && [ "$UNINSTALL_FLAG" = 1 ]; then
+  printf 'install.sh: --demo and --uninstall are mutually exclusive\n' >&2
+  exit 2
+fi
+
 if [ -t 1 ]; then
   B=$'\033[1m' DIM=$'\033[2m' G=$'\033[32m' Y=$'\033[33m' C=$'\033[36m' R=$'\033[31m' N=$'\033[0m'
 else
@@ -114,7 +119,13 @@ ok()       { printf '  %s✓%s %s\n' "$G" "$N" "$1"; }
 warn()     { printf '  %s!%s %s\n' "$Y" "$N" "$1"; }
 err()      { ERROR_COUNT=$((ERROR_COUNT + 1)); printf '  %s✗%s %s\n' "$R" "$N" "$1" >&2; }
 info()     { printf '  %s·%s %s\n' "$DIM" "$N" "$1"; }
-pretty()   { printf '%s' "${1/#"$HOME"/\~}"; }
+pretty() {
+  case "$1" in
+    "$HOME") printf '~' ;;
+    "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
 
 is_owned_link() {
   local dest="$1" prefix="$2"

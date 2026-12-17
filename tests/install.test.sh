@@ -225,6 +225,22 @@ assert_false "~/.agents not created when absent" test -e "$H3/.agents"
 assert_true "Custom --vault initialized" test -f "$H3/CustomVault/Wiki/index.md"
 assert_false "--no-git skips git init in custom vault" test -d "$H3/CustomVault/.git"
 
+echo "=== 7b. Argument validation & pretty() boundary ==="
+RC_EMPTY_VAULT=0
+run_sandboxed "$H3" bash "$INSTALL" --vault "" >/dev/null 2>&1 || RC_EMPTY_VAULT=$?
+assert_eq "Empty separate --vault \"\" exits 2" "$RC_EMPTY_VAULT" "2"
+
+RC_EMPTY_DEV=0
+run_sandboxed "$H3" bash "$INSTALL" --dev-dir "" >/dev/null 2>&1 || RC_EMPTY_DEV=$?
+assert_eq "Empty separate --dev-dir \"\" exits 2" "$RC_EMPTY_DEV" "2"
+
+RC_MUTUAL=0
+run_sandboxed "$H3" bash "$INSTALL" --demo --uninstall >/dev/null 2>&1 || RC_MUTUAL=$?
+assert_eq "Mutually exclusive --demo --uninstall exits 2" "$RC_MUTUAL" "2"
+
+DEMO_OTHER_HOME="$(run_sandboxed "$H3" bash "$INSTALL" --demo --vault "${H3}-other/Vault")"
+assert_true "pretty() preserves \$HOME-other prefix without mangling to ~-other" grep -q "${H3}-other/Vault" <<<"$DEMO_OTHER_HOME"
+
 echo "=== 8. Zero-leak check & plugin validation ==="
 LEAKS="$(python3 -B -c '
 import pathlib, re, subprocess, sys

@@ -27,7 +27,13 @@ ok()   { OK_N=$((OK_N + 1)); printf '  %s✓%s %s\n' "$G" "$N" "$1"; }
 warn() { WARN_N=$((WARN_N + 1)); printf '  %s!%s %s\n' "$Y" "$N" "$1"; }
 info() { printf '  %s·%s %s\n' "$DIM" "$N" "$1"; }
 
-pretty() { printf '%s' "${1/#"$HOME"/\~}"; }
+pretty() {
+  case "$1" in
+    "$HOME") printf '~' ;;
+    "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
 
 check_skill_link() {
   local label="$1" dir="$2"

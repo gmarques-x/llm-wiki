@@ -56,8 +56,11 @@ def _format_entry(path: Path, vault: Path) -> str:
     mtime_date = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d")
 
     if path.suffix.lower() == ".md":
-        note = parse_note(path, vault)
         rel_no_ext = rel_path[:-3] if rel_path.lower().endswith(".md") else rel_path
+        try:
+            note = parse_note(path, vault)
+        except (OSError, UnicodeDecodeError):
+            return f"- [[{rel_no_ext}|{path.stem}]] — (unreadable note) *(updated {mtime_date})*"
         raw_title = note.frontmatter.get("title")
         title = _collapse_ws(str(raw_title)) if raw_title is not None and str(raw_title).strip() else note.stem
 

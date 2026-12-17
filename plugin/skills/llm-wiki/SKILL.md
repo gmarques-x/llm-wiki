@@ -9,7 +9,7 @@ Use this skill for deep maintenance and structured workflows on the personal Obs
 
 Before editing any wiki file, respect `~/Notes/Wiki/SCHEMA.md`:
 - `Projects/<repo-dir-name>.md` matches the exact directory name under `~/Developer/`.
-- `Wiki/{Issues,Design,Patterns}/<kebab-case-slug>.md` uses lowercase kebab-case filenames and must declare `type`, `title`, `status`, `confidence` (`verified | synthesized | hypothesis`), `outcome` (`resolved | worked | failed | mixed`), non-empty `sources` (`repo:`, `raw:`, `url:`, or `session:`), `updated`, and a 1-line `summary`.
+- `Wiki/{Issues,Design,Patterns}/<kebab-case-slug>.md` uses lowercase kebab-case filenames and must declare `type`, `title`, `status`, `confidence` (`verified | synthesized | hypothesis`), non-empty `sources` (`repo:`, `raw:`, `url:`, or `session:`), `updated`, and a 1-line `summary` (plus optional `outcome` (`resolved | worked | failed | mixed`), especially for `Design/` notes).
 - **Never edit or delete files in `~/Notes/Wiki/Raw/`.**
 - **Never edit `~/Notes/Daily/` or `~/Notes/Inbox/` automatically** unless the user explicitly instructs you to process or archive a specific file.
 

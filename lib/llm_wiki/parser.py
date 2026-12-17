@@ -455,6 +455,34 @@ def extract_summary_callout(body: str) -> str:
     return ""
 
 
+def extract_callout(body: str, title: str) -> str:
+    """Extract contiguous lines from the first Obsidian callout matching title outside code fences."""
+    target = title.strip()
+    if not target:
+        return ""
+    pattern = re.compile(
+        rf"^\s*>\s*\[![^\]]+\][+-]?\s*{re.escape(target)}\b\s*(?::\s*(.*))?$",
+        re.IGNORECASE,
+    )
+    normalized = _normalize_newlines(body)
+    lines = _strip_fenced_code_blocks(normalized).split("\n")
+
+    for i, line in enumerate(lines):
+        match = pattern.match(line)
+        if not match:
+            continue
+        collected: list[str] = []
+        inline = (match.group(1) or "").strip()
+        if inline:
+            collected.append(inline)
+        j = i + 1
+        while j < len(lines) and re.match(r"^\s*>", lines[j]):
+            collected.append(re.sub(r"^\s*>\s?", "", lines[j]).rstrip())
+            j += 1
+        return "\n".join(collected).strip()
+    return ""
+
+
 def extract_section(body: str, heading: str) -> str:
     """Extract markdown content under a heading up to the next heading of same or higher level."""
     normalized = _normalize_newlines(body)

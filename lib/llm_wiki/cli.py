@@ -19,7 +19,9 @@ from llm_wiki.lint import lint_vault
 from llm_wiki.vault import commit_vault, has_auto_changes, init_vault, vault_lock
 
 _TEMPLATES_DIR = Path(__file__).resolve().parents[2] / "templates"
-_WRITE_CMD_RE = re.compile(r"\bllm-wiki\b[^\n;|&]*\b(init|log|sync-index|commit)\b")
+_WRITE_CMD_RE = re.compile(
+    r"\bllm-wiki\b[^\n;|&]*\b(init|log|commit|sync-index(?![^\n;|&]*\s--check(?:\s|$|[;|&])))\b"
+)
 
 
 def _emit_json(payload: dict[str, Any]) -> None:

@@ -215,6 +215,26 @@ class TestParser(unittest.TestCase):
         self.assertNotIn("[[SCHEMA]]", retro)
         self.assertEqual(extract_section(body, "Nonexistent Section"), "")
 
+    def test_extract_callout_matches_title_outside_code_fences(self) -> None:
+        from llm_wiki.parser import extract_callout
+
+        body = (
+            "```markdown\n"
+            "> [!warning] Guardrails\n"
+            "> - Fake fenced guardrail.\n"
+            "```\n\n"
+            "> [!warning] Guardrails\n"
+            "> - Keep `install.sh` Bash 3.2 compatible.\n"
+            "> - Never commit secrets.\n\n"
+            "Trailing prose.\n"
+        )
+        extracted = extract_callout(body, "Guardrails")
+        self.assertEqual(
+            extracted,
+            "- Keep `install.sh` Bash 3.2 compatible.\n- Never commit secrets.",
+        )
+        self.assertEqual(extract_callout(body, "Missing"), "")
+
 
 class TestIndex(unittest.TestCase):
     def test_sync_index_preserves_prose_and_check_mode(self) -> None:
@@ -324,6 +344,35 @@ class TestIndex(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 append_log(vault, op="bogus", title="Bad op")
+
+    def test_sync_index_and_lint_survive_non_utf8_markdown(self) -> None:
+        from llm_wiki.config import WikiConfig
+        from llm_wiki.index import sync_index
+        from llm_wiki.lint import lint_vault
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            vault = tmp_path / "vault"
+            dev_dir = tmp_path / "Developer"
+            dev_dir.mkdir()
+            (vault / "Projects").mkdir(parents=True)
+            (vault / "Wiki" / "Issues").mkdir(parents=True)
+            (vault / "Wiki" / "Design").mkdir(parents=True)
+            (vault / "Wiki" / "Patterns").mkdir(parents=True)
+            (vault / "Wiki" / "Raw").mkdir(parents=True)
+            (vault / "Wiki" / "index.md").write_text("", encoding="utf-8")
+
+            bad_note = vault / "Wiki" / "Issues" / "bad-bytes.md"
+            bad_note.write_bytes(b"\xff\xfe\x00\x80invalid utf8")
+
+            res = sync_index(vault)
+            self.assertTrue(res["in_sync"])
+            index_text = (vault / "Wiki" / "index.md").read_text(encoding="utf-8")
+            self.assertIn("[[Wiki/Issues/bad-bytes|bad-bytes]]", index_text)
+            self.assertIn("unreadable note", index_text)
+
+            lint_res = lint_vault(WikiConfig(vault=vault, dev_dir=dev_dir))
+            self.assertGreaterEqual(lint_res["errors"], 1)
 
 
 class TestVault(unittest.TestCase):
@@ -796,6 +845,53 @@ class TestContext(unittest.TestCase):
             self.assertTrue(res["truncated"])
             self.assertIn("my-app", res["markdown"])
             self.assertIn("NEVER skip local codesign on release builds.", res["markdown"])
+
+    def test_build_context_guardrails_callout_fallback_and_merged_stack(self) -> None:
+        from llm_wiki.config import WikiConfig
+        from llm_wiki.context import build_context
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            vault = tmp_path / "Notes"
+            dev_dir = tmp_path / "Developer"
+            (vault / "Projects").mkdir(parents=True)
+            (vault / "Wiki" / "Issues").mkdir(parents=True)
+
+            repo_dir = dev_dir / "dotfiles"
+            (repo_dir / "apps" / "Core").mkdir(parents=True)
+            (repo_dir / "install.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+            # Nested 2 levels deep (beyond infer_repo_stack 1-level scan)
+            (repo_dir / "apps" / "Core" / "Package.swift").write_text("// swift\n", encoding="utf-8")
+
+            (vault / "Projects" / "dotfiles.md").write_text(
+                (
+                    "---\n"
+                    "status: active\n"
+                    "stack:\n"
+                    "  - macos\n"
+                    "  - shell\n"
+                    "  - python\n"
+                    "  - swift\n"
+                    "---\n\n"
+                    "# dotfiles\n\n"
+                    "> [!info] Summary\n"
+                    "> Personal macOS bootstrapper.\n\n"
+                    "> [!warning] Guardrails\n"
+                    "> - Keep `install.sh` Bash 3.2 compatible.\n"
+                    "> - Never commit secrets.\n"
+                ),
+                encoding="utf-8",
+            )
+
+            cfg = WikiConfig(vault=vault, dev_dir=dev_dir)
+            res = build_context(cfg, repo_dir)
+            self.assertEqual(res["mode"], "project")
+            self.assertEqual(res["stack"], ["macos", "python", "shell", "swift"])
+            md = res["markdown"]
+            self.assertIn("Stack: macos, python, shell, swift", md)
+            self.assertIn("### Guardrails", md)
+            self.assertIn("Keep `install.sh` Bash 3.2 compatible.", md)
+            self.assertIn("Never commit secrets.", md)
 
 
 class TestLint(unittest.TestCase):
@@ -1298,6 +1394,40 @@ class TestCLIAndHooks(unittest.TestCase):
             ).stdout.strip()
             self.assertTrue(subject.startswith("wiki(auto): my-app ("), subject)
 
+            # Read-only sync-index --check must NOT create touch marker
+            check_cmd_payload = {
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": "llm-wiki sync-index --check",
+                    },
+                },
+                "conversationId": "conv-check-only",
+            }
+            check_cmd_res = self._run_cli(
+                ["hook", "post-tool-use"], env, stdin_text=json.dumps(check_cmd_payload)
+            )
+            self.assertEqual(check_cmd_res.returncode, 0)
+            self.assertEqual(json.loads(check_cmd_res.stdout), {})
+            self.assertFalse((tmp_path / "llm-wiki-touched-conv-check-only").exists())
+
+            # write_to_file with TargetFile inside vault MUST create touch marker
+            write_to_file_payload = {
+                "toolCall": {
+                    "name": "write_to_file",
+                    "args": {
+                        "TargetFile": str(vault / "Wiki" / "Patterns" / "target-file-touch.md"),
+                    },
+                },
+                "conversationId": "conv-write-to-file",
+            }
+            wtf_res = self._run_cli(
+                ["hook", "post-tool-use"], env, stdin_text=json.dumps(write_to_file_payload)
+            )
+            self.assertEqual(wtf_res.returncode, 0)
+            self.assertEqual(json.loads(wtf_res.stdout), {})
+            self.assertTrue((tmp_path / "llm-wiki-touched-conv-write-to-file").is_file())
+
             # Fallback TMPDIR marker when artifactDirectoryPath is absent + llm-wiki command detection
             cmd_payload = {
                 "toolCall": {
@@ -1521,7 +1651,10 @@ class TestPlugin(unittest.TestCase):
         self.assertEqual(hooks["SessionStart"][0]["command"], "bash ./hooks/session-start.sh")
 
         self.assertIn("PostToolUse", hooks)
-        self.assertEqual(hooks["PostToolUse"][0]["matcher"], "write_file|edit_file|run_command")
+        self.assertEqual(
+            hooks["PostToolUse"][0]["matcher"],
+            "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command",
+        )
         self.assertEqual(
             hooks["PostToolUse"][0]["hooks"][0]["command"],
             "bash ./hooks/post-tool-use.sh",
@@ -1548,7 +1681,7 @@ class TestPlugin(unittest.TestCase):
 
         for file_path in self.PLUGIN_DIR.rglob("*"):
             if file_path.is_file():
-                content = file_path.read_text(encoding="utf-8")
+                content = file_path.read_text(encoding="utf-8", errors="ignore")
                 self.assertNotIn("/Users/", content, f"Hardcoded /Users/ path found in {file_path}")
 
     def test_plugin_shell_hook_wrappers_end_to_end(self) -> None:
